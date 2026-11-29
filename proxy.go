@@ -9,15 +9,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 type FnosProxy struct {
 	*httputil.ReverseProxy
 	debug            bool
 	expectedPassword string
+	sidMu            sync.Mutex
 	sid              string
 	port             int
 	qb               *Qbit
@@ -81,71 +82,55 @@ func (p *FnosProxy) autoAuth() bool {
 	return p.expectedPassword == ""
 }
 
-func (p *FnosProxy) updateSid(resp *http.Response) error {
-	if !p.autoAuth() {
+// reloadSid reuses the session the download center already authenticated.
+// The upstream password is masked in the process arguments and qBittorrent bans
+// clients that keep guessing it, so there is no password fallback at all.
+// ensureSid makes sure a session cookie is available before a request is
+// forwarded, so the very first API call is authenticated instead of being
+// answered with 403 while the cookie is still being fetched.
+func (p *FnosProxy) ensureSid() error {
+	p.sidMu.Lock()
+	defer p.sidMu.Unlock()
+	if p.sid != "" {
 		return nil
 	}
-	for _, cookie := range resp.Cookies() {
-		if cookie.Name == "SID" {
-			p.sid = cookie.Value
-			p.debugf("updated sid: %s\n", p.sid)
-			return nil
-		}
-	}
-	return fmt.Errorf("no SID cookie found")
+	return p.reloadSid()
 }
 
 func (p *FnosProxy) reloadSid() error {
 	if !p.autoAuth() {
 		return nil
 	}
-
-	data := url.Values{}
-	data.Set("username", "admin")
-	if password, err := p.qb.GetPassword(); err != nil {
-		return fmt.Errorf("get password: %w", err)
-	} else {
-		data.Set("password", password)
-	}
-
-	resp, err := p.fetch("POST", "/api/v2/auth/login", strings.NewReader(data.Encode()), func(req *http.Request) {
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	})
+	uds, err := p.qb.GetUds()
 	if err != nil {
-		return fmt.Errorf("login request: %w", err)
+		return fmt.Errorf("get socket path: %w", err)
 	}
-	defer resp.Body.Close()
-
-	if err := p.updateSid(resp); err != nil {
-		return fmt.Errorf("update SID from cookies: %w", err)
+	if sid := pickWorkingSession(uds, sessionsFromDownloadCenter()); sid != "" {
+		p.sid = sid
+		p.debugf("reused sid: %s\n", sid)
+		return nil
 	}
-	return nil
+	return fmt.Errorf("no usable SID in the download center memory")
 }
 
-func (p *FnosProxy) handlAuth(r *httputil.ProxyRequest) {
-	if strings.Contains(r.In.URL.Path, "/api/v2/auth/login") {
-		// update the login request body with correct password
-		body, _ := io.ReadAll(r.In.Body)
-		r.In.ParseForm()
-		outPassword, _ := p.qb.GetPassword()
-		if !p.autoAuth() {
-			parts := strings.Split(string(body), "&")
-			p.debugf("parts: %v\n", parts)
-			for _, part := range parts {
-				if after, ok := strings.CutPrefix(part, "password="); ok {
-					inputPassword := after
-					if inputPassword != p.expectedPassword {
-						outPassword = ""
-						break
-					}
-				}
-			}
-		}
-		body = fmt.Appendf(nil, "username=admin&password=%s", outPassword)
-		r.Out.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
-		r.Out.ContentLength = int64(len(body))
-		r.Out.Body = io.NopCloser(bytes.NewBuffer(body))
+// ServeHTTP answers the WebUI login endpoint locally: the session cookie is
+// always injected by the proxy, so the password never reaches qBittorrent.
+func (p *FnosProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && r.URL.Path == "/api/v2/auth/login" {
+		p.handleLogin(w, r)
+		return
 	}
+	p.ReverseProxy.ServeHTTP(w, r)
+}
+
+func (p *FnosProxy) handleLogin(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	if p.expectedPassword != "" && r.PostFormValue("password") != p.expectedPassword {
+		p.debugf("login rejected\n")
+		fmt.Fprint(w, "Fails.")
+		return
+	}
+	fmt.Fprint(w, "Ok.")
 }
 
 func (p *FnosProxy) ErrorHandler(w http.ResponseWriter, r *http.Request, err error) {
@@ -159,37 +144,55 @@ func (p *FnosProxy) Rewrite(r *httputil.ProxyRequest) {
 	p.debugf("request: %v\n", r.In.URL.Path)
 	r.Out.URL.Scheme = "http"
 	r.Out.URL.Host = "unix"
-	r.Out.Host = "unix"
+	r.Out.Host = "localhost"
 	r.Out.Header.Del("Referer")
 	r.Out.Header.Del("Origin")
+	if err := p.ensureSid(); err != nil {
+		p.debugf("ensure sid: %v\n", err)
+	}
 	if p.sid != "" {
 		r.Out.AddCookie(&http.Cookie{
 			Name:  "SID",
 			Value: p.sid,
 		})
 	}
-	p.handlAuth(r)
 }
 
 func (p *FnosProxy) ModifyResponse(resp *http.Response) error {
 	if !p.autoAuth() {
 		return nil
 	}
-	// update SID from response cookies
-	p.updateSid(resp)
-
 	contentType := resp.Header.Get("Content-Type")
 	isHtml := strings.Contains(contentType, "text/html")
 
-	// for any non-HTML response with 403 status, reload SID
+	// the session may have been rotated by qBittorrent: refresh it and replay
+	// idempotent requests once with the new cookie
 	if resp.StatusCode == http.StatusForbidden && !isHtml {
-		return p.reloadSid()
+		if err := p.ensureSid(); err != nil {
+			return err
+		}
+		if resp.Request.Method == http.MethodGet || resp.Request.Method == http.MethodHead {
+			return p.refetch(resp)
+		}
 	}
 
 	// Check if response is HTML with login form
 	if resp.Request.URL.Path == "/" && isHtml {
 		return p.handleHtmlIndex(resp)
 	}
+	return nil
+}
+
+// refetch replays the request with the current session cookie.
+func (p *FnosProxy) refetch(resp *http.Response) error {
+	newResp, err := p.fetch(resp.Request.Method, resp.Request.URL.Path, nil, func(req *http.Request) {
+		req.Header = resp.Request.Header.Clone()
+		req.AddCookie(&http.Cookie{Name: "SID", Value: p.sid})
+	})
+	if err != nil {
+		return fmt.Errorf("refetch request: %w", err)
+	}
+	*resp = *newResp
 	return nil
 }
 
